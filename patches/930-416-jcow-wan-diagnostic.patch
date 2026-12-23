@@ -1,0 +1,119 @@
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -5453,11 +5453,36 @@
+ }
+ 
+ 
++/* Default off. A change takes effect at the next normal GPON setup
++ * or T-CONT event. No arbitrary register access or forced restart.
++ */
++static bool jcow_wan_buffers;
++module_param(jcow_wan_buffers, bool, 0600);
++MODULE_PARM_DESC(jcow_wan_buffers, "Test EN7528 QDMA1 GPON buffer accounting on next setup");
++
+ static void airoha_eth_update_gpon_pse_buf(struct airoha_gdm_dev *dev,
+ 					   unsigned int active_channels)
+ {
+ 	struct airoha_qdma *qdma = &dev->eth->qdma[1];
+ 	u32 chan_thr, total_thr, val;
++
++	if (airoha_is(dev->eth, econet_en7528) && READ_ONCE(jcow_wan_buffers) &&
++	    qdma->econet && qdma->econet->regs) {
++		struct qregs __iomem *regs = qdma->econet->regs;
++
++		/* Two data channels on the test topology. Use the bounded
++		 * vendor-derived threshold policy, preserving unrelated bits.
++		 */
++		chan_thr = min(32U, 128U / max(active_channels, 1U));
++		val = econet_rreg(&regs->buf_usage_cfg);
++		val &= ~(EN751221_PSE_BUF_CH_THR_MASK |
++			 EN751221_PSE_BUF_TOTAL_THR_MASK);
++		val |= EN751221_PSE_BUF_CTRL_EN | EN751221_PSE_BUF_ESTIMATE_EN |
++		       FIELD_PREP(EN751221_PSE_BUF_CH_THR_MASK, chan_thr) |
++		       FIELD_PREP(EN751221_PSE_BUF_TOTAL_THR_MASK, 128);
++		econet_wreg(val, &regs->buf_usage_cfg);
++		return;
++	}
+ 
+ 	/* gpon_init_qdma_tx_buff() starts with conservative thresholds while
+ 	 * only the implicit ONU-ID T-CONT exists. xpon_reset_qdma_tx_buf()
+@@ -5541,7 +5566,8 @@
+ 	    mode == AIROHA_XPON_MODE_GPON)
+ 		airoha_qdma_set(&dev->eth->qdma[1], REG_PSE_BUF_USAGE_CFG,
+ 				PSE_BUF_ESTIMATE_EN_MASK);
+-	else
++	else if (!(airoha_is(dev->eth, econet_en7528) &&
++		   mode == AIROHA_XPON_MODE_GPON && READ_ONCE(jcow_wan_buffers)))
+ 		airoha_qdma_clear(&dev->eth->qdma[1], REG_PSE_BUF_USAGE_CFG,
+ 				  PSE_BUF_ESTIMATE_EN_MASK);
+ 
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1719,6 +1719,46 @@
+ 			  active, session, total, session_total, last, pending);
+ }
+ static DEVICE_ATTR_RO(gpon_bip);
++
++/* Read-only, non-atomic sample. Status bits do not measure grant sizes.
++ * Use counter deltas only within a single O5 session.
++ */
++static ssize_t jcow_wan_stats_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct xpon_priv *priv = dev_get_drvdata(dev);
++	struct airoha_qdma_mips *wan;
++	struct airoha_gdm_common *common;
++	struct econet_q_tx *tx;
++
++	if (!priv || priv->match_data->version != econet_en7528 ||
++	    !priv->gdm_dev || !priv->ploam || !READ_ONCE(priv->mac_enabled) ||
++	    ploam_get_state(priv->ploam) != GPON_O5_OPERATION)
++		return -ENETDOWN;
++
++	common = airoha_gdm_common_from_netdev(priv->gdm_dev);
++	if (!common || !common->eth || common->family != AIROHA_ETH_FAMILY_ECONET)
++		return -ENODEV;
++	wan = common->eth->qdma[1].econet;
++	if (!wan || !wan->regs)
++		return -ENODEV;
++	tx = &wan->q_tx[0];
++	if (!tx->qchain_regs)
++		return -ENODEV;
++
++	return sysfs_emit(buf,
++		"buf=%08x tx0_desc=%d free=%u cpu=%u hw=%u channels=%u "
++		"gbl=%08x grant_status=%08x tx_gem=%u tx_burst=%u\n",
++		econet_rreg(&wan->regs->buf_usage_cfg),
++		tx->ndesc, (unsigned int)READ_ONCE(tx->free_count),
++		econet_rreg(&tx->qchain_regs->tx_cpui),
++		econet_rreg(&tx->qchain_regs->tx_hwi),
++		(unsigned int)common->eth->qdma[1].num_channels,
++		gpon_read(priv, GPON_GBL_CFG), gpon_read(priv, 0x234),
++		gpon_read(priv, GPON_DBG_TX_GEM_CNT),
++		gpon_read(priv, GPON_DBG_TX_BST_CNT));
++}
++static DEVICE_ATTR_RO(jcow_wan_stats);
+ 
+ static struct attribute *gpon_bip_attrs[] = {
+ 	&dev_attr_gpon_bip.attr,
+@@ -4625,6 +4665,9 @@
+ 
+ 	platform_set_drvdata(pdev, priv);
+ 	if (airoha_xpon_is_gpon(priv)) {
++		if (priv->match_data->version == econet_en7528 &&
++		    device_create_file(dev, &dev_attr_jcow_wan_stats))
++			dev_warn(dev, "WAN diagnostic unavailable\n");
+ 		ret = devm_device_add_group(dev, &gpon_bip_group);
+ 		if (ret)
+ 			dev_warn(dev, "failed to add the BIP sysfs group: %d\n",
+@@ -4674,6 +4717,10 @@
+ 	priv = platform_get_drvdata(pdev);
+ 	if (!priv)
+ 		return;
++
++	if (priv->match_data->version == econet_en7528 &&
++	    airoha_xpon_is_gpon(priv))
++		device_remove_file(priv->dev, &dev_attr_jcow_wan_stats);
+ 
+ 	dev_info(priv->dev, "removing xPON mode %s\n",
+ 		 airoha_xpon_mode_name(priv->mode));
