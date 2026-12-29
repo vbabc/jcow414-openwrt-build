@@ -39,7 +39,20 @@ jobs:
             diffutils perl time cmake ninja-build pkgconf libelf-dev libdw-dev \
             zstd xz-utils device-tree-compiler
 
+      - name: Restore matched kernel and cross compiler
+        id: prepared
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: rc1-ubuntu24-${{ runner.arch }}-v1-${{ hashFiles('ci/build-observe.sh', 'ci/rc1-kmods.txt', 'ci/uday-airtel-feeds.conf', '.github/workflows/observe.yml') }}
+          path: |
+            ${{ runner.temp }}/rc1/.observe-source
+            ${{ runner.temp }}/rc1/.config
+            ${{ runner.temp }}/rc1/staging_dir
+            ${{ runner.temp }}/rc1/build_dir/target-*/linux-airoha_en7528/linux-6.18.55
+
       - name: Build RC1 kernel and standalone observer
+        env:
+          CACHE_HIT: ${{ steps.prepared.outputs.cache-hit }}
         shell: bash
         run: bash ci/build-observe.sh
 
