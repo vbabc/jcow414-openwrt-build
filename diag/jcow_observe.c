@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* EN7528 GPON observation only. No device binding, polling or write method. */
+/* Observation by default. Two mutually exclusive, time-limited trials. */
+#include <linux/workqueue.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -7,6 +8,31 @@
 #include <linux/of_address.h>
 
 static void __iomem *wan, *gpon;
+static unsigned int trial;
+module_param(trial, uint, 0400);
+MODULE_PARM_DESC(trial, "0 observe; 1 secondary timeslice; 2 congestion policy");
+static u32 original, candidate, offset;
+static void restore(struct work_struct *work)
+{
+	if (readl(wan + offset) == candidate) {
+		writel(original, wan + offset);
+		if (readl(wan + offset) != original)
+			pr_err("jcow_observe: rollback readback failed\n");
+	}
+}
+static DECLARE_DELAYED_WORK(expiry, restore);
+
+static int limits(char *buf, const struct kernel_param *kp)
+{
+	if (!wan)
+		return -ENODEV;
+	return scnprintf(buf, PAGE_SIZE,
+		"primary=%08x secondary=%08x cong=%08x channels=%08x meter=%08x aux=%08x\n",
+		readl(wan + 0x98), readl(wan + 0x620), readl(wan + 0xa0),
+		readl(wan + 0x160), readl(wan + 0x94), readl(wan + 0x150));
+}
+static const struct kernel_param_ops limit_ops = { .get = limits };
+module_param_cb(limits, &limit_ops, NULL, 0400);
 
 /* Resolve the two existing driver resources by name, then check exact layout.
  * The MAC and DMA remain owned by the native drivers throughout.
@@ -106,7 +132,7 @@ static int __init observe_init(void)
 	bool matched = root && of_device_is_compatible(root, "jiofiber,jcow414");
 
 	of_node_put(root);
-	if (!matched)
+	if (!matched || trial > 2)
 		return -ENODEV;
 	wan = map_window("econet,en7528-eth", "qdma1", 0x1fb55000, 0x1000, 0);
 	if (!wan)
@@ -117,11 +143,35 @@ static int __init observe_init(void)
 		wan = NULL;
 		return -ENODEV;
 	}
+	if (trial) {
+		offset = trial == 1 ? 0x620 : 0xa0;
+		candidate = trial == 1 ? 0x31 : 0xe00700fa;
+		original = readl(wan + offset);
+		if (original != (trial == 1 ? 0x1f40 : 0xc000) ||
+		    readl(wan + 0x90) != 0x80100080 ||
+		    readl(wan + 0x10) != readl(wan + 0x14))
+			goto fail;
+		writel(candidate, wan + offset);
+		if (readl(wan + offset) != candidate) {
+			writel(original, wan + offset);
+			readl(wan + offset);
+			goto fail;
+		}
+		schedule_delayed_work(&expiry, 90 * HZ);
+	}
 	return 0;
+fail:
+	iounmap(gpon);
+	iounmap(wan);
+	return -EBUSY;
 }
 
 static void __exit observe_exit(void)
 {
+	if (trial) {
+		cancel_delayed_work_sync(&expiry);
+		restore(NULL);
+	}
 	iounmap(gpon);
 	iounmap(wan);
 }
@@ -129,4 +179,4 @@ static void __exit observe_exit(void)
 module_init(observe_init);
 module_exit(observe_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("JCOW414 EN7528 read-only GPON and WAN counter sample");
+MODULE_DESCRIPTION("JCOW414 QDMA observer and bounded single-setting trials");
