@@ -63,6 +63,26 @@ static int pressure(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops pressure_ops = { .get = pressure };
 module_param_cb(pressure, &pressure_ops, NULL, 0400);
 
+/* GPON MAC only. Preserve latched flags; never touch PHY clear-on-read
+ * counters, interrupt status, optical controls or the PLOAM FIFOs.
+ * CRC and HEC are local receiver counters, not OLT feedback.
+ */
+static int mac_sample(char *buf, const struct kernel_param *kp)
+{
+	if (!gpon)
+		return -ENODEV;
+	return scnprintf(buf, PAGE_SIZE,
+		"guard=%u overhead=%u delay=%u sync=%u filter=%u grp0=%u grp1=%u "
+		"rxgem=%u crc=%u gtc=%u hec1=%u hec2=%u hecuc=%u\n",
+		readl(gpon + 0x094), readl(gpon + 0x090),
+		readl(gpon + 0x208), readl(gpon + 0x35c),
+		readl(gpon + 0x220), readl(gpon + 0x228), readl(gpon + 0x22c),
+		readl(gpon + 0x300), readl(gpon + 0x304), readl(gpon + 0x308),
+		readl(gpon + 0x330), readl(gpon + 0x334), readl(gpon + 0x338));
+}
+static const struct kernel_param_ops mac_ops = { .get = mac_sample };
+module_param_cb(mac, &mac_ops, NULL, 0400);
+
 /* One non-atomic sample per read. No exported pointers or arbitrary offsets.
  * Grant status fields describe modes and grant numbers, not bytes granted.
  */
